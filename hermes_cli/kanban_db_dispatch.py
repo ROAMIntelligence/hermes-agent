@@ -1936,7 +1936,7 @@ def check_respawn_guard(
 # the board still says ready. One row at episode start plus one `respawn_guard_stale`
 # row at the threshold keeps ``kanban tail`` readable — the old per-tick append cost
 # ~720 identical rows/day per frozen card and hid the freeze (t_8f5a7e3d).
-_RESPAWN_GUARD_STALE_SECONDS = 7200  # 2 hours
+_RESPAWN_GUARD_STALE_SECONDS = 21600  # 6 hours
 
 
 def _respawn_guard_episode_start(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
