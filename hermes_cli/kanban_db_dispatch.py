@@ -102,40 +102,67 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 # "Landed + live-verified. PR #987 → squash c1dfd6b4 on main") is a completion
 # receipt, not evidence of an open PR. Step 4 must therefore read the words
 # around each mention: only a mention that is still open — or that says nothing
-# about its state (fail closed) — blocks a re-spawn. The window is per mention so
-# a landed PR in the same comment cannot mask a second, open one.
-_PR_MENTION_WINDOW = 500
-# Unambiguous "this PR already landed" markers. `closed` only counts next to a
-# PR/#NNN token: bare "closed" is ordinary prose ("both items are closed on bytes").
-_PR_LANDED_RE = re.compile(
-    r"(?i)(?:\bmerg(?:ed|e[- ]commit)\b|\bmerged?[_ ]at\b|\bsquash(?:ed)?\b|\blanded\b"
-    r"|\b(?:pr|pull\s+request|#\d+)\b[^\n]{0,24}?\bclosed\b)"
+# about its state (fail closed) — blocks a re-spawn.
+#
+# The classification is bound to the mention's OWN sentence (no fixed-char
+# window: a `merged` from a neighbouring paragraph cleared live open PRs —
+# t_8f5a7e3d review round 1) and a landing only counts with a RECEIPT shape,
+# never a bare verb: "Never merged here", "### What landed" and "merged A into
+# itself" each cleared a genuinely open PR under the old ±500-char window.
+_PR_SENTENCE_END_RE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+|\s+[—–]\s+")
+# Receipt shapes: `squash <7+ hex>` (optionally backticked/quoted), a merge into
+# a branch or commit (`merged at|into|on|by`), or an explicit "PR … closed".
+_PR_RECEIPT_RE = re.compile(
+    r"(?:(?i:\bsquash(?:ed)?\b)[^0-9a-fA-F]{0,8}[0-9a-fA-F]{7,40}\b"
+    r"|(?i:\bmerg(?:ed|e)\s+(?:at|into|on|by)\b)"
+    r"|(?i:\b(?:pr|pull\s*request|#\d+)\s*(?:#\d+)?\s*(?:is\s+|was\s+|has\s+been\s+|now\s+)?closed\b)"
+    r"|(?i:\bclosed\s+(?:the\s+|this\s+|that\s+)?(?:pr|pull\s*request)\b))"
 )
-# Explicit "not done yet" markers WIN over any landing marker in the same window:
-# "opened PR #N — awaiting review, not merged" must still guard.
+# Explicit "not done yet" markers WIN over any receipt shape in the same
+# sentence: "opened PR #N — awaiting review, not merged" must still guard. The
+# fleet's live open phrasings are post-position ("PR … open", "never merged",
+# "DO NOT MERGE", "HELD", "will squash … once approved") — the old vocabulary
+# only matched pre-position "opened PR", so four live open PRs slipped through.
 _PR_PENDING_RE = re.compile(
-    r"(?i)(?:\bnot\s+(?:yet\s+)?(?:been\s+)?(?:merged|landed|closed|squashed)\b"
-    r"|\bunmerged\b|\bawaiting\s+(?:review|merge|approval|sign[- ]?off)\b"
-    r"|\bopen(?:ed)?\s+(?:a\s+|the\s+|new\s+)?(?:pr|pull\s+request|#\d+)\b"
-    r"|\bstill\s+(?:open|draft|awaiting|pending)\b"
-    r"|\bpending\s+(?:review|merge|approval)\b|\bdraft\b|\bwip\b)"
+    r"(?i:\bnot\s+(?:yet\s+)?(?:been\s+)?(?:merged|landed|closed|squashed)\b)"
+    r"|(?i:\bnever\s+merged\b)|(?i:\bunmerged\b)"
+    r"|(?i:\b(?:is|still|remains?)\s+open\b)"
+    r"|(?i:\bopen(?:ed)?\s+for\s+(?:review|merge)\b)"
+    r"|(?i:\bpr\b[^\n]{0,20}\bopen\b)"
+    r"|(?i:\bdo\s+not\s+merge\b)|(?i:\bheld\b)|(?i:\bwip\b)|(?i:\bdraft\b)|(?i:\bawaiting\b)"
+    r"|(?i:\bopened\s+(?:a\s+|the\s+|new\s+)?(?:pr|pull\s*request|#\d+)\b)"
+    r"|(?i:\bwill\s+squash\b)|(?i:\bsquash[- ]merge\s+once\b)|(?i:\bonce\s+approved\b)"
 )
 
 
-def _pr_mention_is_open(body: str, start: int, end: int) -> bool:
-    """True when the text around one PR mention says it is still open (or
-    says nothing about its state — fail closed)."""
-    window = body[max(0, start - _PR_MENTION_WINDOW):min(len(body), end + _PR_MENTION_WINDOW)]
-    if _PR_PENDING_RE.search(window):
+def _pr_mention_sentence(body: str, start: int, end: int) -> str:
+    """The sentence that contains one PR mention, with the URL itself replaced
+    by the token ``PR`` so post-position phrasings ("PR … open", "PR … closed")
+    also apply to a URL mention."""
+    seg_start, seg_end = 0, len(body)
+    for sep in _PR_SENTENCE_END_RE.finditer(body):
+        if sep.end() <= start:
+            seg_start = sep.end()
+        elif sep.start() >= end:
+            seg_end = sep.start()
+            break
+    return body[seg_start:start] + " PR " + body[end:seg_end]
+
+
+def _pr_mention_is_open(sentence: str) -> bool:
+    """True when one mention's own sentence says the PR is still open (or says
+    nothing about its state — fail closed)."""
+    if _PR_PENDING_RE.search(sentence):
         return True
-    return not _PR_LANDED_RE.search(window)
+    return not _PR_RECEIPT_RE.search(sentence)
 
 
 def _comment_records_open_pr(body: str) -> bool:
     """True when *body* mentions a PR that is still open."""
+    body = body or ""
     return any(
-        _pr_mention_is_open(body, m.start(), m.end())
-        for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body or "")
+        _pr_mention_is_open(_pr_mention_sentence(body, m.start(), m.end()))
+        for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body)
     )
 
 

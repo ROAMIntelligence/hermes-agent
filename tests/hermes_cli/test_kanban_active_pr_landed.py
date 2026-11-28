@@ -68,6 +68,48 @@ OPEN_BODIES = [
     "https://github.com/example/repo/pull/1030 is still open.",
 ]
 
+# Review round 1 (t_8f5a7e3d) found the first cut cleared four REAL open PRs:
+# a bare "merged"/"landed" anywhere in ±500 chars counted as a receipt, so
+# "Never merged here", a "### What landed" heading, and "merged A into itself"
+# (a data-bug sentence) all cleared the mention. Each body below is the live
+# comment abridged to the causal sentences; the URL must keep guarding.
+LIVE_OPEN_BODIES = [
+    # t_464658cb — "PR open — handoff to review" + "Never merged here."
+    "## Built, green on the box, PR open — handoff to review\n\n"
+    "**PR #1001** `feat(t_464658cb): rail [165] bounded, jittered worker.adopt receipt retry`\n"
+    "https://github.com/ROAMIntelligence/belac-deploy/pull/1001 — head `27e8acfcd`, "
+    "base `main@1447c42b8`\n"
+    "**MERGEABLE / CLEAN**, both checks green on that head. Never merged here.",
+    # t_8ad36fd0 — PR-A/PR-B MERGED, the URL's PR-C is OPEN/HELD
+    "Run 3 — PR-C open, all three PRs now accounted for.\n\n"
+    "- PR-A #364 (schema ledger 1020–1100): MERGED.\n"
+    "- PR-B #365 (staleness RETIRED pre-Phase-19 Exa codes): MERGED.\n"
+    "- PR-C #377 (prescreen_shadow_log write path): OPEN, CI green, base a423ffd. "
+    "https://github.com/ROAMIntelligence/ROAM-Intelligence-v2/pull/377 — HELD "
+    "(backend tier), merge is Caleb's.",
+    # t_aba4a0fb — "PR #461 open (DO NOT MERGE)" + a "### What landed" heading
+    "## A/B done — measured, PR #461 open (build-to-ready, DO NOT MERGE)\n\n"
+    "Branch `feat/dedup-jev-ab-harness` @ `71da48e` → PR "
+    "https://github.com/ROAMIntelligence/ROAM-Intelligence-v2/pull/461 "
+    "(base `main`, MERGEABLE, CI running).\n\n"
+    "### What landed\n- `app/dedup/jev_judge.py` — judge. Nothing deleted.",
+    # t_58d62c7c — "backend PR open (HELD)" + "merged A into itself" (a data bug)
+    "**Checkpoint — backend PR open (HELD), FE fallback in progress**\n\n"
+    "Backend PR: https://github.com/ROAMIntelligence/ROAM-Intelligence-v2/pull/370 "
+    "(head 63ab38b) — HELD for Caleb's merge.\n\n"
+    "**Item 1a** — enforcement folded B into A and **merged A into itself**. "
+    "Whole cluster vanished from partner reads.",
+]
+
+# Review round 1 synthetics: open language beats a future squash plan, and a
+# landing in a NEIGHBOURING sentence must not clear the mention's own sentence.
+LIVE_OPEN_SYNTHETIC = [
+    "PR #42 is open for review; we will squash-merge once approved. "
+    "https://github.com/example/repo/pull/42",
+    "PR #42 open for review. The earlier rail work landed on main yesterday. "
+    "https://github.com/example/repo/pull/42",
+]
+
 
 def _task(conn, title: str = "t") -> str:
     return kb.create_task(
@@ -123,6 +165,68 @@ def test_open_pr_mention_still_guards(kanban_home: Path, body: str) -> None:
         tid = _task(conn)
         _comment(conn, tid, body)
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize("body", LIVE_OPEN_BODIES + LIVE_OPEN_SYNTHETIC)
+def test_live_open_pr_bodies_still_guard(kanban_home: Path, body: str) -> None:
+    """The four live open-PR comments + both review synthetics must guard."""
+    with kbc.connect() as conn:
+        tid = _task(conn)
+        _comment(conn, tid, body)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_bare_landing_word_is_not_a_receipt(kanban_home: Path) -> None:
+    """A landing verb alone (no sha / merged-at-into-on / closed shape) is not
+    evidence the PR landed — fail closed."""
+    with kbc.connect() as conn:
+        tid = _task(conn)
+        _comment(conn, tid, "PR https://github.com/example/repo/pull/77 merged yesterday.")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_receipt_in_a_neighbouring_sentence_does_not_clear(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = _task(conn)
+        _comment(
+            conn,
+            tid,
+            "PR https://github.com/example/repo/pull/42 is open. "
+            "The earlier rail work merged into main at 21:55Z.",
+        )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_neighbouring_receipt_does_not_clear_a_bare_mention(kanban_home: Path) -> None:
+    """A receipt shape in the NEXT sentence must not clear a mention that says
+    nothing about its own state (whole-comment scoping is what round 1 broke)."""
+    with kbc.connect() as conn:
+        tid = _task(conn)
+        _comment(
+            conn,
+            tid,
+            "**PR**: https://github.com/example/repo/pull/42 — head `3910bcdccd`, "
+            "base `e6d50ffb`.\n\nThe earlier PR #7 merged into main at 21:55Z.",
+        )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_pending_marker_beats_a_receipt_in_the_same_sentence(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = _task(conn)
+        _comment(
+            conn,
+            tid,
+            "PR https://github.com/example/repo/pull/42 is open for review; "
+            "the previous head was merged into main at 21:55Z (squash `c1dfd6b4`).",
+        )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_stale_guard_threshold_is_six_hours() -> None:
+    """The live hand-port and the repo both run 6 h; a 2 h value here while
+    live says 21600 was review round 1's artifact drift (t_8f5a7e3d)."""
+    assert kbd._RESPAWN_GUARD_STALE_SECONDS == 6 * 3600
 
 
 def test_forge_issue_only_comment_does_not_guard(kanban_home: Path) -> None:
