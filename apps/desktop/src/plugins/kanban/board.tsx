@@ -237,6 +237,35 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
   )
 }
 
+// ── card ─────────────────────────────────────────────────────────────────────
+
+/** Preview line for one card. The list route (`GET /board`) is body-less by
+ *  design: it ships `latest_summary`, and the drawer (`GET /tasks/{id}`) is the
+ *  one place body text lives — so the preview NEVER falls back to `body`. A
+ *  card with no summary yet (or only whitespace) renders the explicit
+ *  placeholder the caller passes instead of an empty line. */
+export function cardPreview(task: KanbanTask, placeholder: string): string {
+  const summary = task.latest_summary?.trim()
+
+  return summary ? summary : placeholder
+}
+
+/** Quick-filter haystack: title, id, assignee. Deliberately NOT `body` — the
+ *  list payload stopped carrying it, and matching a field the card cannot
+ *  render would be a phantom hit (full text lives in the drawer). */
+export function matchesQuickFilter(task: KanbanTask, query: string, tenant: string, assignee: string): boolean {
+  const q = query.trim().toLowerCase()
+
+  const haystack = [task.title, task.id, task.assignee]
+    .filter((part): part is string => !!part)
+    .join(' ')
+    .toLowerCase()
+
+  return (
+    (!q || haystack.includes(q)) && (!tenant || task.tenant === tenant) && (!assignee || task.assignee === assignee)
+  )
+}
+
 function Card({
   columns,
   onDelete,
@@ -257,7 +286,7 @@ function Card({
   const k = useKanban()
   const [dragging, setDragging] = useState(false)
   const meta = columnMeta(task.status)
-  const summary = task.latest_summary || task.body
+  const summary = cardPreview(task, k.noSummary)
   const fallback = useDefaultAssignee()
   const arc = arcState(task, fallback)
 
@@ -297,9 +326,7 @@ function Card({
           <span className="line-clamp-2 text-[0.8125rem] font-medium leading-snug text-foreground">
             {task.title || task.id}
           </span>
-          {summary && (
-            <span className="line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{summary}</span>
-          )}
+          <span className="line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{summary}</span>
           <CardFooter arc={arc} task={task} />
         </div>
       </ContextMenuTrigger>
@@ -1170,18 +1197,15 @@ export function KanbanBoardPage() {
     [board]
   )
 
-  // Client-side filters, mirroring the dashboard (search over title/body/id).
+  // Client-side filters. The list route is body-less by design, so search scope
+  // is title/id/assignee — matching body text would be a phantom hit on a field
+  // the board never receives (full text lives in the drawer, GET /tasks/{id}).
   const filtered = useMemo(() => {
     if (!board) {
       return null
     }
 
-    const q = search.trim().toLowerCase()
-
-    const keep = (task: KanbanTask) =>
-      (!q || `${task.title} ${task.body ?? ''} ${task.id}`.toLowerCase().includes(q)) &&
-      (!tenant || task.tenant === tenant) &&
-      (!assignee || task.assignee === assignee)
+    const keep = (task: KanbanTask) => matchesQuickFilter(task, search, tenant, assignee)
 
     return { ...board, columns: board.columns.map(col => ({ ...col, tasks: col.tasks.filter(keep) })) }
   }, [board, search, tenant, assignee])
