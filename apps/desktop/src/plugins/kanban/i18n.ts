@@ -28,6 +28,7 @@ type KanbanMessages = {
   filterCards: string
   noMatch: string
   noTasks: string
+  noSummary: string
   open: string
   select: (modifier: string) => string
   deselect: string
@@ -245,6 +246,7 @@ export const en: KanbanMessages = {
   filterCards: 'Filter cards…',
   noMatch: 'No tasks match the filters',
   noTasks: 'No tasks on this board',
+  noSummary: 'No summary yet',
   open: 'Open',
   select: modifier => `Select (${modifier}-click)`,
   deselect: 'Deselect',
@@ -459,6 +461,7 @@ const ja: KanbanMessages = {
   filterCards: 'カードを絞り込み…',
   noMatch: 'フィルタに一致するタスクはありません',
   noTasks: 'このボードにタスクはありません',
+  noSummary: '要約はまだありません',
   open: '開く',
   select: modifier => `選択（${modifier}クリック）`,
   deselect: '選択解除',
@@ -672,6 +675,7 @@ const zh: KanbanMessages = {
   filterCards: '筛选卡片…',
   noMatch: '没有符合筛选条件的任务',
   noTasks: '此面板暂无任务',
+  noSummary: '暂无摘要',
   open: '打开',
   select: modifier => `选择（${modifier}点击）`,
   deselect: '取消选择',
@@ -882,6 +886,7 @@ const zhHant: KanbanMessages = {
   filterCards: '篩選卡片…',
   noMatch: '沒有符合篩選條件的任務',
   noTasks: '此面板尚無任務',
+  noSummary: '尚無摘要',
   open: '開啟',
   select: modifier => `選取（${modifier}點擊）`,
   deselect: '取消選取',
