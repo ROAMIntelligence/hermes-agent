@@ -98,6 +98,46 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A comment that RECORDS a landed PR ("merged — PR #989 → squash b867d61e0",
+# "Landed + live-verified. PR #987 → squash c1dfd6b4 on main") is a completion
+# receipt, not evidence of an open PR. Step 4 must therefore read the words
+# around each mention: only a mention that is still open — or that says nothing
+# about its state (fail closed) — blocks a re-spawn. The window is per mention so
+# a landed PR in the same comment cannot mask a second, open one.
+_PR_MENTION_WINDOW = 500
+# Unambiguous "this PR already landed" markers. `closed` only counts next to a
+# PR/#NNN token: bare "closed" is ordinary prose ("both items are closed on bytes").
+_PR_LANDED_RE = re.compile(
+    r"(?i)(?:\bmerg(?:ed|e[- ]commit)\b|\bmerged?[_ ]at\b|\bsquash(?:ed)?\b|\blanded\b"
+    r"|\b(?:pr|pull\s+request|#\d+)\b[^\n]{0,24}?\bclosed\b)"
+)
+# Explicit "not done yet" markers WIN over any landing marker in the same window:
+# "opened PR #N — awaiting review, not merged" must still guard.
+_PR_PENDING_RE = re.compile(
+    r"(?i)(?:\bnot\s+(?:yet\s+)?(?:been\s+)?(?:merged|landed|closed|squashed)\b"
+    r"|\bunmerged\b|\bawaiting\s+(?:review|merge|approval|sign[- ]?off)\b"
+    r"|\bopen(?:ed)?\s+(?:a\s+|the\s+|new\s+)?(?:pr|pull\s+request|#\d+)\b"
+    r"|\bstill\s+(?:open|draft|awaiting|pending)\b"
+    r"|\bpending\s+(?:review|merge|approval)\b|\bdraft\b|\bwip\b)"
+)
+
+
+def _pr_mention_is_open(body: str, start: int, end: int) -> bool:
+    """True when the text around one PR mention says it is still open (or
+    says nothing about its state — fail closed)."""
+    window = body[max(0, start - _PR_MENTION_WINDOW):min(len(body), end + _PR_MENTION_WINDOW)]
+    if _PR_PENDING_RE.search(window):
+        return True
+    return not _PR_LANDED_RE.search(window)
+
+
+def _comment_records_open_pr(body: str) -> bool:
+    """True when *body* mentions a PR that is still open."""
+    return any(
+        _pr_mention_is_open(body, m.start(), m.end())
+        for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body or "")
+    )
+
 
 @dataclass
 class DispatchResult:
@@ -1860,6 +1900,8 @@ def check_respawn_guard(
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    A comment that RECORDS a merged/landed PR is a receipt, not an open PR
+    #    (t_8f5a7e3d): each mention is classified by the words around it.
     #    Exception: a handoff AFTER the newest PR comment (operator reassign,
     #    reviewer changes_requested, review reopen) names the profile that must
     #    now work on THAT PR — a closer or the implementer finishing it, not a
@@ -1872,13 +1914,14 @@ def check_respawn_guard(
         (task_id, pr_cutoff),
     ).fetchall():
         body = _kb._lossy_text(c["body"])
-        if not (body and _RESPAWN_GUARD_PR_URL_RE.search(body)):
+        if not (body and _comment_records_open_pr(body)):
             continue
         events = conn.execute(
             # Strictly after: a same-second tie stays guarded (fail closed).
             "SELECT kind, payload FROM task_events "
             "WHERE task_id = ? AND created_at > ? "
-            "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
+            "AND kind IN ('assigned', 'changes_requested', 'review_reopened', "
+            "'status', 'promoted', 'unblocked', 'reclaimed')",
             (task_id, int(c["created_at"] or 0)),
         ).fetchall()
         if any(_is_handoff_event(e["kind"], e["payload"]) for e in events):
@@ -1886,6 +1929,78 @@ def check_respawn_guard(
         return "active_pr"
 
     return None
+
+
+
+# A guard episode that outlives this budget is not "busy": the card is frozen and
+# the board still says ready. One row at episode start plus one `respawn_guard_stale`
+# row at the threshold keeps ``kanban tail`` readable — the old per-tick append cost
+# ~720 identical rows/day per frozen card and hid the freeze (t_8f5a7e3d).
+_RESPAWN_GUARD_STALE_SECONDS = 7200  # 2 hours
+
+
+def _respawn_guard_episode_start(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Epoch of the first ``respawn_guarded`` row since the last non-guard event."""
+    prior = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? "
+        "AND kind NOT IN ('respawn_guarded', 'respawn_guard_stale') "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    floor = int(prior["created_at"] or 0) if prior is not None else 0
+    row = conn.execute(
+        "SELECT MIN(created_at) FROM task_events WHERE task_id = ? "
+        "AND kind = 'respawn_guarded' AND created_at >= ?",
+        (task_id, floor),
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else None
+
+
+def _record_respawn_guard(
+    conn: sqlite3.Connection, task_id: str, reason: str, *, now: Optional[int] = None
+) -> Optional[int]:
+    """Record one ``respawn_guarded`` row per guard episode, and surface an
+    episode older than ``_RESPAWN_GUARD_STALE_SECONDS`` exactly once as
+    ``respawn_guard_stale``. Returns the episode age when a stale row was
+    written, else None. Caller holds the write txn."""
+    now = int(time.time()) if now is None else int(now)
+    # The last real event (a ``respawn_guard_stale`` row this helper wrote must
+    # not look like the end of the episode).
+    last = conn.execute(
+        "SELECT kind, payload, created_at FROM task_events WHERE task_id = ? "
+        "AND kind != 'respawn_guard_stale' "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    same_episode = (
+        last is not None
+        and last["kind"] == "respawn_guarded"
+        and _kb._json_or(last["payload"], {}).get("reason") == reason
+    )
+    if not same_episode:
+        _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
+        return None
+    since = _respawn_guard_episode_start(conn, task_id)
+    if since is None:
+        since = int(last["created_at"] or now)
+    age = now - since
+    if age < _RESPAWN_GUARD_STALE_SECONDS:
+        return None
+    already = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'respawn_guard_stale' "
+        "AND created_at >= ? LIMIT 1",
+        (task_id, since),
+    ).fetchone()
+    if already:
+        return None
+    _kb._append_event(
+        conn, task_id, "respawn_guard_stale",
+        {"reason": reason, "since": since, "age_seconds": age},
+    )
+    _kb._log.warning(
+        "kanban: respawn guard stale task=%s reason=%s age=%ss", task_id, reason, age
+    )
+    return age
 
 
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
@@ -2309,7 +2424,7 @@ def _dispatch_lane_task(
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                _record_respawn_guard(conn, task_id, guard_reason)
         return False
 
     def _count_spawn(name: str) -> None:
