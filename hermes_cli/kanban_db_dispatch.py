@@ -98,6 +98,73 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A comment that RECORDS a landed PR ("merged — PR #989 → squash b867d61e0",
+# "Landed + live-verified. PR #987 → squash c1dfd6b4 on main") is a completion
+# receipt, not evidence of an open PR. Step 4 must therefore read the words
+# around each mention: only a mention that is still open — or that says nothing
+# about its state (fail closed) — blocks a re-spawn.
+#
+# The classification is bound to the mention's OWN sentence (no fixed-char
+# window: a `merged` from a neighbouring paragraph cleared live open PRs —
+# t_8f5a7e3d review round 1) and a landing only counts with a RECEIPT shape,
+# never a bare verb: "Never merged here", "### What landed" and "merged A into
+# itself" each cleared a genuinely open PR under the old ±500-char window.
+_PR_SENTENCE_END_RE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+|\s+[—–]\s+")
+# Receipt shapes: `squash <7+ hex>` (optionally backticked/quoted), a merge into
+# a branch or commit (`merged at|into|on|by`), or an explicit "PR … closed".
+_PR_RECEIPT_RE = re.compile(
+    r"(?:(?i:\bsquash(?:ed)?\b)[^0-9a-fA-F]{0,8}[0-9a-fA-F]{7,40}\b"
+    r"|(?i:\bmerg(?:ed|e)\s+(?:at|into|on|by)\b)"
+    r"|(?i:\b(?:pr|pull\s*request|#\d+)\s*(?:#\d+)?\s*(?:is\s+|was\s+|has\s+been\s+|now\s+)?closed\b)"
+    r"|(?i:\bclosed\s+(?:the\s+|this\s+|that\s+)?(?:pr|pull\s*request)\b))"
+)
+# Explicit "not done yet" markers WIN over any receipt shape in the same
+# sentence: "opened PR #N — awaiting review, not merged" must still guard. The
+# fleet's live open phrasings are post-position ("PR … open", "never merged",
+# "DO NOT MERGE", "HELD", "will squash … once approved") — the old vocabulary
+# only matched pre-position "opened PR", so four live open PRs slipped through.
+_PR_PENDING_RE = re.compile(
+    r"(?i:\bnot\s+(?:yet\s+)?(?:been\s+)?(?:merged|landed|closed|squashed)\b)"
+    r"|(?i:\bnever\s+merged\b)|(?i:\bunmerged\b)"
+    r"|(?i:\b(?:is|still|remains?)\s+open\b)"
+    r"|(?i:\bopen(?:ed)?\s+for\s+(?:review|merge)\b)"
+    r"|(?i:\bpr\b[^\n]{0,20}\bopen\b)"
+    r"|(?i:\bdo\s+not\s+merge\b)|(?i:\bheld\b)|(?i:\bwip\b)|(?i:\bdraft\b)|(?i:\bawaiting\b)"
+    r"|(?i:\bopened\s+(?:a\s+|the\s+|new\s+)?(?:pr|pull\s*request|#\d+)\b)"
+    r"|(?i:\bwill\s+squash\b)|(?i:\bsquash[- ]merge\s+once\b)|(?i:\bonce\s+approved\b)"
+)
+
+
+def _pr_mention_sentence(body: str, start: int, end: int) -> str:
+    """The sentence that contains one PR mention, with the URL itself replaced
+    by the token ``PR`` so post-position phrasings ("PR … open", "PR … closed")
+    also apply to a URL mention."""
+    seg_start, seg_end = 0, len(body)
+    for sep in _PR_SENTENCE_END_RE.finditer(body):
+        if sep.end() <= start:
+            seg_start = sep.end()
+        elif sep.start() >= end:
+            seg_end = sep.start()
+            break
+    return body[seg_start:start] + " PR " + body[end:seg_end]
+
+
+def _pr_mention_is_open(sentence: str) -> bool:
+    """True when one mention's own sentence says the PR is still open (or says
+    nothing about its state — fail closed)."""
+    if _PR_PENDING_RE.search(sentence):
+        return True
+    return not _PR_RECEIPT_RE.search(sentence)
+
+
+def _comment_records_open_pr(body: str) -> bool:
+    """True when *body* mentions a PR that is still open."""
+    body = body or ""
+    return any(
+        _pr_mention_is_open(_pr_mention_sentence(body, m.start(), m.end()))
+        for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body)
+    )
+
 
 @dataclass
 class DispatchResult:
@@ -1860,6 +1927,8 @@ def check_respawn_guard(
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    A comment that RECORDS a merged/landed PR is a receipt, not an open PR
+    #    (t_8f5a7e3d): each mention is classified by the words around it.
     #    Exception: a handoff AFTER the newest PR comment (operator reassign,
     #    reviewer changes_requested, review reopen) names the profile that must
     #    now work on THAT PR — a closer or the implementer finishing it, not a
@@ -1872,13 +1941,14 @@ def check_respawn_guard(
         (task_id, pr_cutoff),
     ).fetchall():
         body = _kb._lossy_text(c["body"])
-        if not (body and _RESPAWN_GUARD_PR_URL_RE.search(body)):
+        if not (body and _comment_records_open_pr(body)):
             continue
         events = conn.execute(
             # Strictly after: a same-second tie stays guarded (fail closed).
             "SELECT kind, payload FROM task_events "
             "WHERE task_id = ? AND created_at > ? "
-            "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
+            "AND kind IN ('assigned', 'changes_requested', 'review_reopened', "
+            "'status', 'promoted', 'unblocked', 'reclaimed')",
             (task_id, int(c["created_at"] or 0)),
         ).fetchall()
         if any(_is_handoff_event(e["kind"], e["payload"]) for e in events):
@@ -1886,6 +1956,78 @@ def check_respawn_guard(
         return "active_pr"
 
     return None
+
+
+
+# A guard episode that outlives this budget is not "busy": the card is frozen and
+# the board still says ready. One row at episode start plus one `respawn_guard_stale`
+# row at the threshold keeps ``kanban tail`` readable — the old per-tick append cost
+# ~720 identical rows/day per frozen card and hid the freeze (t_8f5a7e3d).
+_RESPAWN_GUARD_STALE_SECONDS = 21600  # 6 hours
+
+
+def _respawn_guard_episode_start(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Epoch of the first ``respawn_guarded`` row since the last non-guard event."""
+    prior = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? "
+        "AND kind NOT IN ('respawn_guarded', 'respawn_guard_stale') "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    floor = int(prior["created_at"] or 0) if prior is not None else 0
+    row = conn.execute(
+        "SELECT MIN(created_at) FROM task_events WHERE task_id = ? "
+        "AND kind = 'respawn_guarded' AND created_at >= ?",
+        (task_id, floor),
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else None
+
+
+def _record_respawn_guard(
+    conn: sqlite3.Connection, task_id: str, reason: str, *, now: Optional[int] = None
+) -> Optional[int]:
+    """Record one ``respawn_guarded`` row per guard episode, and surface an
+    episode older than ``_RESPAWN_GUARD_STALE_SECONDS`` exactly once as
+    ``respawn_guard_stale``. Returns the episode age when a stale row was
+    written, else None. Caller holds the write txn."""
+    now = int(time.time()) if now is None else int(now)
+    # The last real event (a ``respawn_guard_stale`` row this helper wrote must
+    # not look like the end of the episode).
+    last = conn.execute(
+        "SELECT kind, payload, created_at FROM task_events WHERE task_id = ? "
+        "AND kind != 'respawn_guard_stale' "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    same_episode = (
+        last is not None
+        and last["kind"] == "respawn_guarded"
+        and _kb._json_or(last["payload"], {}).get("reason") == reason
+    )
+    if not same_episode:
+        _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
+        return None
+    since = _respawn_guard_episode_start(conn, task_id)
+    if since is None:
+        since = int(last["created_at"] or now)
+    age = now - since
+    if age < _RESPAWN_GUARD_STALE_SECONDS:
+        return None
+    already = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'respawn_guard_stale' "
+        "AND created_at >= ? LIMIT 1",
+        (task_id, since),
+    ).fetchone()
+    if already:
+        return None
+    _kb._append_event(
+        conn, task_id, "respawn_guard_stale",
+        {"reason": reason, "since": since, "age_seconds": age},
+    )
+    _kb._log.warning(
+        "kanban: respawn guard stale task=%s reason=%s age=%ss", task_id, reason, age
+    )
+    return age
 
 
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
@@ -2309,7 +2451,7 @@ def _dispatch_lane_task(
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                _record_respawn_guard(conn, task_id, guard_reason)
         return False
 
     def _count_spawn(name: str) -> None:
