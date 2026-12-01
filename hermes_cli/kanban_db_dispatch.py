@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_REASON_MARKER
+from hermes_cli.quiet_single_query import KANBAN_WORKER_START_MARKER
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -341,19 +342,50 @@ _EXIT_TRAILER_RE = re.compile(
 )
 
 
+def _worker_log_current_run(task_id: str, board: Optional[str] = None) -> Optional[str]:
+    """The per-task log's text for the CURRENT run only; None when it carries no spawn marker.
+
+    ``_open_worker_log`` appends across every re-run and ``_default_spawn`` writes
+    ``[kanban-worker-start] run=<id>`` before each spawn. A run that dies before its
+    exit epilogue (SIGKILL / OOM / runtime cap / init death / gateway recycle) writes
+    no trailer, so scanning the whole log reads a PREVIOUS run's trailer as this run's:
+    a stale rc=75 refunds a charged crash and a stale rc=0 books an init death as a
+    clean-exit protocol violation. Only text after the newest marker can be attributed
+    to this run, so a log with no marker at all fails closed — no trailer for this run.
+
+    The 4 KiB tail is enough for a short run, but a long run's marker sits further
+    back: a tail without a marker re-reads the whole (rotation-bounded) log instead of
+    mistaking "marker out of window" for "no marker".
+    """
+    try:
+        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
+    except Exception:
+        raw = ""
+    cut = raw.rfind(KANBAN_WORKER_START_MARKER)
+    if cut == -1:
+        try:
+            raw = _kb.read_worker_log(task_id, board=board) or ""
+        except Exception:
+            return None
+        cut = raw.rfind(KANBAN_WORKER_START_MARKER)
+        if cut == -1:
+            return None
+    return raw[cut:]
+
+
 def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
-    """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
+    """Exit code from the trailer the run that just died wrote to its own log; None when absent.
 
     The durable twin of ``_recent_worker_exits``: written by the worker itself
     (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
     or not the process running this sweep ever reaped the worker. Last trailer
-    wins — the log is append-mode across re-runs.
+    wins — inside the newest spawn's segment only: the log is append-mode across
+    re-runs, so an earlier run's trailer must not be read as this one's.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
+    raw = _worker_log_current_run(task_id, board=board)
+    if raw is None:
         return None
-    matches = _EXIT_TRAILER_RE.findall(raw or "")
+    matches = _EXIT_TRAILER_RE.findall(raw)
     return int(matches[-1]) if matches else None
 
 
@@ -369,15 +401,16 @@ _EXIT_REASON_LINE_RE = re.compile(
 
 
 def _worker_log_rate_limit_reason(task_id: str, board: Optional[str] = None) -> Optional[str]:
-    """The LAST trailer's ``reason=<name>`` from the worker's own log; None when bare or absent.
+    """The LAST trailer's ``reason=<name>`` in the CURRENT run's segment; None when bare or absent.
 
     Read positionally, not by "any reason line anywhere": a bare trailer that a later run wrote must
     not inherit an earlier run's reason, so the last line carrying the trailer prefix decides — and it
-    contributes None when it has no suffix.
+    contributes None when it has no suffix. The segment starts at the newest spawn marker for the same
+    reason: a run that died before its exit epilogue wrote no trailer, and the previous run's
+    ``reason=rate_limit`` must not refund it.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
-    except Exception:
+    raw = _worker_log_current_run(task_id, board=board)
+    if raw is None:
         return None
     reason: Optional[str] = None
     for line in raw.splitlines():
@@ -1184,7 +1217,7 @@ _PROTOCOL_VIOLATION_ERROR = (
 _EXIT_SUMMARY_MARKER = "Resume this session with:"
 # Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
 _LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
-_LOG_NOISE_PREFIXES = ("session_id:", "Query:", "Initializing agent")
+_LOG_NOISE_PREFIXES = ("session_id:", "Query:", "Initializing agent", KANBAN_WORKER_START_MARKER.strip())
 
 
 def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
@@ -1201,11 +1234,11 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
+
+    Only the CURRENT run's segment is quoted: the log is append-mode across
+    re-runs, and a previous run's words are not this run's last output.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return ""
+    raw = _worker_log_current_run(task_id, board=board)
     if not raw:
         return ""
     raw = _EXIT_TRAILER_RE.sub("", raw)
@@ -3294,6 +3327,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     log_f = _open_worker_log(task, board)
+    # Run-scoped log boundary: the dead-worker sweep reads trailers only after the
+    # newest marker, so a run that dies before its exit epilogue is never booked
+    # with an earlier run's rc/reason.
+    with contextlib.suppress(OSError):
+        log_f.write(f"\n{KANBAN_WORKER_START_MARKER}run={task.current_run_id}\n".encode())
+        log_f.flush()
     try:
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,

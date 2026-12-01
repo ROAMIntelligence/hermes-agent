@@ -48,6 +48,15 @@ KANBAN_WORKER_EXIT_REASON_MARKER = " reason="
 _EXIT_REASON_UNSAFE = re.compile(r"[^a-z0-9_]")
 
 
+# First line the DISPATCHER writes to the per-task log for each spawn. The log is append-mode across
+# re-runs, so a trailer only belongs to the run that wrote it: a worker that dies during init
+# (SIGKILL / OOM / runtime cap / gateway recycle) never reaches ``exit_single_query`` and leaves no
+# trailer, and the dead-worker sweep must not read an earlier run's ``rc=`` as this run's exit.
+# Kept BELOW ``exit_single_query`` for the same reason as the reason marker above: the rail's splice
+# anchor spans the exit-trailer constant through that definition.
+KANBAN_WORKER_START_MARKER = "[kanban-worker-start] "
+
+
 def _write_worker_exit_trailer(code: int, reason: str | None = None) -> None:
     """Append the ``[kanban-worker-exit] rc=<code> reason=<name>`` trailer to stderr; writes nothing else.
 
