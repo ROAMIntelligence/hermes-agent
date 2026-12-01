@@ -327,11 +327,18 @@ def _append_worker_log(tid: str, text: str) -> None:
         f.write(text)
 
 
+def _mark_spawn(conn, tid: str) -> None:
+    """Write the run boundary ``_default_spawn`` writes before the run's own output."""
+    run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (tid,)).fetchone()["current_run_id"]
+    _append_worker_log(tid, f"\n{kbd.KANBAN_WORKER_START_MARKER}run={run_id}\n")
+
+
 def _reap_dead_75(conn, tid: str, pid: int, log_text=None) -> list[str]:
     """Claim ``tid`` for a worker the reap registry saw exit 75, optionally leave
     ``log_text`` in its log, and run one dead-worker sweep."""
     host = kb._claimer_id().split(":", 1)[0]
     kb.claim_task(conn, tid, claimer=f"{host}:w{pid}")
+    _mark_spawn(conn, tid)
     conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
     conn.commit()
     kbd._record_worker_exit(pid, _exited_status(kb.KANBAN_RATE_LIMIT_EXIT_CODE))
@@ -480,6 +487,7 @@ def test_rate_limit_exit_requeues_without_counting_failure(
             # it with a rate_limited outcome), then point the claim at this
             # host + a dead pid so the crash path acts on it.
             kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
+            _mark_spawn(conn, tid)
             conn.execute(
                 "UPDATE tasks SET worker_pid=?, consecutive_failures=? "
                 "WHERE id=?",

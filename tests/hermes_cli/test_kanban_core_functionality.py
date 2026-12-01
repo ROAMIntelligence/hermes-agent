@@ -1344,12 +1344,13 @@ def test_dead_worker_reap_surfaces_the_workers_own_last_output(kanban_home, driv
     on the reap event — with the CLI exit summary trimmed — instead of only the canned label."""
     import hermes_cli.kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="handoff", assignee="worker")
         log_path = kb.worker_log_path(tid)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(_WORKER_LOG_TAIL)
+        log_path.write_text(f"{kbd.KANBAN_WORKER_START_MARKER}run=1\n" + _WORKER_LOG_TAIL)
 
         drive(conn, tid, 991100)
 
@@ -1379,7 +1380,7 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
         tid = kb.create_task(conn, title="handoff", assignee="worker")
         log_path = kb.worker_log_path(tid, board=board)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(_WORKER_LOG_TAIL)
+        log_path.write_text(f"{kbd.KANBAN_WORKER_START_MARKER}run=1\n" + _WORKER_LOG_TAIL)
         host_prefix = kb._claimer_id().split(":", 1)[0]
         assert kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock") is not None
         kbd._set_worker_pid(conn, tid, 991101)
