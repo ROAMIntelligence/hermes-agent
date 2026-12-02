@@ -7,14 +7,20 @@ on:
 jobs:
   check:
     name: JS & TS checks
-    # One 32-core job replaces a 14-leg matrix. The matrix spread about 612s
-    # of check payload over 4-core runners. It paid about 371s of repeated
-    # setup to do it: 14 checkouts, 14 node installs, 14 node_modules
-    # restores.
+    # One job replaces a 14-leg matrix: a single checkout, node install and
+    # node_modules restore, then every ``check:*`` sub-script at once.
+    # vitest, tsc and eslint each size their own worker pool from the core
+    # count, so this also fits the standard 4-vCPU runner.
     #
-    # One larger runner installs one time. vitest, tsc and eslint each size
-    # their own worker pool from the core count.
-    runs-on: ubuntu-latest-32-core
+    # Standard ``ubuntu-latest`` on purpose. This repository is owned by a
+    # personal GitHub account (Pro plan), and larger runners such as
+    # ``ubuntu-latest-32-core`` can only be provisioned by organizations and
+    # enterprises. A job pinned to a label the account cannot obtain queues
+    # forever and never starts — that happened to run 46095145456 on
+    # 2026-11-28: every ``ubuntu-latest`` job in it started within seconds,
+    # while this one and the desktop E2E stayed queued. Keep CI jobs on
+    # labels this account can actually obtain.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
