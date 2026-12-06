@@ -3852,23 +3852,54 @@ def invalidate_descendants_for_parent_reopen(
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
+    backfill: bool = False, expected_status: Optional[str] = None,
 ) -> bool:
-    """Update title/body/assignee (when given) and move ``triage -> todo`` in one
-    txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
-    gating still applies; the audit comment is written only when a field changed.
+    """Record a ``specified`` event for a task and update title/body/assignee (when given).
+
+    ``triage -> todo`` is the only promotion. A card in ``ready`` or ``blocked``
+    keeps its status and its ``block_kind``: a specification is not an answer to
+    the human's question, so it must never unblock a card. Lands in ``todo``
+    (not ``ready``) so parent gating still applies. The audit comment is written
+    only when a field changed. Idempotent per body: a call for a body that
+    already carries a ``specified`` event writes no second event and changes
+    nothing, so a re-run is inert. False when the task is unknown, its status
+    cannot carry a spec, or ``expected_status`` no longer matches (the card
+    moved between the caller's read and this write).
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
     assignee = _canonical_assignee(assignee)
+    where = "id = ? AND status IN ('triage', 'ready', 'blocked')"
+    where_params: list[Any] = [task_id]
+    if expected_status is not None:
+        where += " AND status = ?"
+        where_params.append(expected_status)
     with write_txn(conn):
         existing = conn.execute(
-            "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
-            (task_id,),
+            f"SELECT title, body, assignee, status FROM tasks WHERE {where}",
+            tuple(where_params),
         ).fetchone()
         if existing is None:
             return False
-        sets: list[str] = ["status = 'todo'"]
-        params: list[Any] = []
+        source_status = existing["status"]
+        new_status = "todo" if source_status == "triage" else source_status
+        spec_body = body if body is not None else (existing["body"] or "")
+        spec_sha = hashlib.sha256((spec_body or "").encode("utf-8")).hexdigest()
+        for seen_row in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'specified'",
+            (task_id,),
+        ).fetchall():
+            try:
+                seen = json.loads(seen_row["payload"] or "{}")
+            except Exception:
+                # Legacy rows carry NULL/garbage payloads; none of them match a sha.
+                continue
+            if isinstance(seen, dict) and seen.get("spec_sha256") == spec_sha:
+                # Already specified against these exact bytes: no second event,
+                # no status change, no comment.
+                return True
+        sets: list[str] = ["status = ?"]
+        params: list[Any] = [new_status]
         changed_fields: list[str] = []
         if title is not None and title.strip() != (existing["title"] or ""):
             sets.append("title = ?")
@@ -3882,10 +3913,9 @@ def specify_triage_task(
             sets.append("assignee = ?")
             params.append(assignee)
             changed_fields.append("assignee")
-        params.append(task_id)
+        params.extend(where_params)
         cur = conn.execute(
-            f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),
+            f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", tuple(params),
         )
         if cur.rowcount != 1:
             return False
@@ -3893,18 +3923,23 @@ def specify_triage_task(
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
                 conn, task_id, author.strip(),
-                "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
+                ("Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.")
+                if source_status == "triage" else
+                ("Specified — updated " + ", ".join(changed_fields)
+                 + f" (status stays {source_status})."),
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        _append_event(conn, task_id, "specified", {
+            "source_status": source_status,
+            "spec_sha256": spec_sha,
+            "actor": (author.strip() if author and author.strip() else None),
+            "backfill": bool(backfill),
+            "changed_fields": changed_fields,
+        })
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
     return True
-
 
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.

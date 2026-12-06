@@ -75,7 +75,7 @@ def test_specify_task_happy_path(kanban_home):
 
     content = jsonlib.dumps({
         "title": "Refined rough",
-        "body": "**Goal**\nA concrete goal.",
+        "body": "**Goal**\nA concrete goal.\n\n**Acceptance criteria**\n- [ ] the goal holds",
     })
     p, _ = _patch_aux_client(content)
     with p:
@@ -119,7 +119,7 @@ def test_cli_specify_tenant_filter(kanban_home, capsys):
             conn, title="inside", triage=True, tenant="proj-a",
         )
 
-    content = jsonlib.dumps({"title": "spec", "body": "body"})
+    content = jsonlib.dumps({"title": "spec", "body": "**Goal**\nbody\n\n**Acceptance criteria**\n- [ ] works"})
     p, _ = _patch_aux_client(content)
     with p:
         rc = _run_cli("specify", "--all", "--tenant", "proj-a", "--json")
@@ -170,12 +170,16 @@ _FIXTURE_SPEC_BODY = (
     "WHAT IT ADDS\n"
     "1. per-field merge.\n"
     "\n"
+    "ACCEPTANCE CRITERIA\n"
+    "- reconcile 100 rows, zero duplicates.\n"
+    "\n"
     + _FIXTURE_STACK_FIT + "\n"
     "\n"
     + _FIXTURE_REDTEAM_BLOCK
 )
 
-_REWRITE_BODY = "**Goal**\nShip the reconciler.\n\n**Approach**\n- merge per field."
+_REWRITE_BODY = ("**Goal**\nShip the reconciler.\n\n**Approach**\n- merge per field.\n\n"
+                 "**Acceptance criteria**\n- [ ] per-field merge lands\n- [ ] no duplicate rows")
 
 
 def _specify_reply(body: str) -> str:
