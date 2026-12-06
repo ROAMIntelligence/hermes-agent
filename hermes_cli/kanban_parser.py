@@ -66,7 +66,7 @@ def _triage_sweep_args(verb: str, Verb: str, noun: str):
     """Shared ``specify`` / ``decompose`` arguments."""
     return (
         _arg("task_id", nargs="?", help=f"Task id to {verb} (required unless --all is given)"),
-        _arg("--all", dest="all_triage", action="store_true", help=f"{Verb} every task currently in the triage column"),
+        _arg("--all", dest="all_triage", action="store_true", help=f"{Verb} every task that can carry a spec (triage, plus any ready/blocked card with no specified event yet)"),
         _arg("--tenant", help="When used with --all, restrict the sweep to this tenant"),
         _arg("--author",
              help=f"Author name recorded on the audit comment (default: $HERMES_PROFILE or '{noun}')"),

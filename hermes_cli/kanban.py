@@ -1301,12 +1301,19 @@ def _retitled_suffix(outcome) -> str:
 
 
 def _cmd_specify(args: argparse.Namespace) -> int:
-    """Spec a triage task (or all) via the auxiliary LLM, promote to todo."""
+    """Spec a task (or all): LLM rewrite from triage, direct record from ready/blocked."""
     from hermes_cli import kanban_specify as spec
 
-    return _run_triage_sweep(args, "specify", spec, spec.specify_task, "specified",
-                             ("task_id", "ok", "reason", "new_title"),
-                             lambda o: f"Specified {o.task_id} → todo{_retitled_suffix(o)}")
+    spec.reset_sweep()
+    rc = _run_triage_sweep(args, "specify", spec, spec.specify_task, "specified",
+                           ("task_id", "ok", "reason", "new_title", "source_status",
+                            "new_status", "skipped"),
+                           spec.describe_outcome)
+    summary = spec.sweep_summary()
+    if summary and bool(getattr(args, "all_triage", False)) and not getattr(args, "json", False):
+        # The card asks the sweep for a count; a single-id run keeps its old output byte-for-byte.
+        print(summary)
+    return rc
 
 
 def _decompose_ok_line(o) -> str:

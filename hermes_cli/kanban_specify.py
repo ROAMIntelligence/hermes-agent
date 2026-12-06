@@ -1,8 +1,19 @@
 """Kanban triage specifier — flesh out a one-liner into a real spec.
 
-``hermes kanban specify [task_id | --all]`` asks the auxiliary LLM for a
-tightened title + concrete body for a Triage task, then flips it
-``triage -> todo`` via ``kanban_db.specify_triage_task``.
+``hermes kanban specify [task_id | --all]`` records a *specification* for a
+task and promotes it out of triage. It asks the auxiliary LLM for a tightened
+title + concrete body for a Triage task, then flips it ``triage -> todo`` via
+``kanban_db.specify_triage_task``.
+
+A task that was born in ``ready`` or ``blocked`` never passes through the
+Triage column, so it could not be specified at all before [193]: the loader
+refused every status but ``triage``. Those statuses are specifiable too, but a
+specification must never *unblock* a card -- the block is the human's question,
+not the spec's -- so only ``triage`` is promoted (``todo``); a ``ready`` card
+stays ``ready`` and a ``blocked`` card keeps its status and its ``block_kind``.
+Those cards take a direct, no-LLM path: the body they already carry is
+recorded as the specification, after the same schema check triage output gets
+(``spec_problem``), so a stub is never stamped as a spec.
 
 Mirrors ``hermes_cli/goals.py``: same aux-client pattern, same "empty config
 => skip, don't crash" tolerance. One shot, no retry loop. JSON mode is not
@@ -12,6 +23,7 @@ back to "whole reply is the body" so a malformed reply never strands a task.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -27,6 +39,10 @@ from utils import env_int
 HERMES_KANBAN_SPECIFY_MAX_TOKENS = max(1500, env_int("HERMES_KANBAN_SPECIFY_MAX_TOKENS", 6000))
 
 logger = logging.getLogger(__name__)
+
+#: Statuses a specification may be recorded from. ``triage`` is the only one
+#: that is promoted (to ``todo``); the other two keep their status.
+SPECIFIABLE_STATUSES = frozenset({"triage", "ready", "blocked"})
 
 
 _SYSTEM_PROMPT = """You are the Kanban triage specifier for the Hermes Agent board.
@@ -70,12 +86,18 @@ Current body:
 
 @dataclass
 class SpecifyOutcome:
-    """Result of specifying a single triage task."""
+    """Result of specifying a single task."""
 
     task_id: str
     ok: bool
     reason: str = ""
     new_title: Optional[str] = None
+    #: status the task was in when the spec was recorded
+    source_status: str = ""
+    #: status the card is left in by the spec (``todo`` only from triage)
+    new_status: str = ""
+    #: True when the card was NOT stamped because its body is not a spec
+    skipped: bool = False
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -170,14 +192,51 @@ def _profile_author(default: str = "specifier") -> str:
     return current_profile_name() or os.environ.get("USER") or default
 
 
-def _load_triage_task(task_id: str) -> tuple[Optional[kb.Task], str]:
-    """``(task, "")`` when the task exists and is in triage, else ``(None, reason)``."""
+# A heading may be wrapped in markdown emphasis, a list bullet, a checkbox, a
+# blockquote or an ATX/setext hash run; all of those normalise away before the
+# comparison. Casefold, so "ACCEPTANCE CRITERIA" counts.
+_HEADING_LEAD_RE = re.compile(r"^[\s>*#`_\-\[\]()]*")
+_HEADING_TRAIL_RE = re.compile(r"[\s*`:_.\-\[\]()]*$")
+_ACCEPTANCE = "acceptance criteria"
+
+
+def _normalise_heading(line: str) -> str:
+    return _HEADING_TRAIL_RE.sub("", _HEADING_LEAD_RE.sub("", line)).strip().casefold()
+
+
+def spec_problem(title: Optional[str], body: Optional[str]) -> str:
+    """Why ``(title, body)`` is not a real specification; ``""`` when it is.
+
+    A specification is non-empty, has a title, and carries an
+    acceptance-criteria block with at least one item under it. This is the
+    gate in front of every ``specified`` event: an empty or unparseable body
+    is an ERROR (no event), never a quiet success.
+    """
+    if not (title or "").strip():
+        return "blank title"
+    if not (body or "").strip():
+        return "blank body"
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        if _normalise_heading(line).startswith(_ACCEPTANCE):
+            if any(rest.strip() for rest in lines[i + 1 :]):
+                return ""
+            return "empty acceptance-criteria block"
+    return "no acceptance-criteria block"
+
+
+def sha256_text(text: Optional[str]) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _load_specifiable_task(task_id: str) -> tuple[Optional[kb.Task], str]:
+    """``(task, "")`` when the task exists and can carry a spec, else ``(None, reason)``."""
     with kbc.connect_closing() as conn:
         task = kb.get_task(conn, task_id)
     if task is None:
         return None, "unknown task id"
-    if task.status != "triage":
-        return None, f"task is not in triage (status={task.status!r})"
+    if task.status not in SPECIFIABLE_STATUSES:
+        return None, f"task is not specifiable (status={task.status!r})"
     return task, ""
 
 
@@ -234,61 +293,188 @@ def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
         return "", ""
 
 
+_SWEEP: Optional[list[SpecifyOutcome]] = None
+
+
+def reset_sweep() -> None:
+    """Start a fresh ``--all`` accounting window (called once per CLI run)."""
+    global _SWEEP
+    _SWEEP = []
+
+
+def _record(outcome: SpecifyOutcome) -> SpecifyOutcome:
+    if _SWEEP is not None:
+        _SWEEP.append(outcome)
+    return outcome
+
+
+def _specified_shas(task_id: str) -> set[str]:
+    """``spec_sha256`` values already recorded for this task (best effort)."""
+    try:
+        with kbc.connect_closing() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'specified'",
+                (task_id,),
+            ).fetchall()
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except Exception:
+            continue
+        if isinstance(payload, dict) and payload.get("spec_sha256"):
+            out.add(str(payload["spec_sha256"]))
+    return out
+
+
+def sweep_summary() -> Optional[str]:
+    """One-line tally for the run just finished; None when no card was attempted."""
+    if not _SWEEP:
+        return None
+    skipped = sum(1 for o in _SWEEP if o.skipped)
+    failed = sum(1 for o in _SWEEP if not o.ok and not o.skipped)
+    specified = sum(1 for o in _SWEEP if o.ok and o.reason == "specified")
+    already = sum(1 for o in _SWEEP if o.ok and o.reason == "already specified")
+    line = f"specified {specified}, skipped-no-spec {skipped}"
+    if already:
+        line += f", already specified {already}"
+    if failed:
+        line += f", failed {failed}"
+    return line
+
+
+def describe_outcome(outcome: SpecifyOutcome) -> str:
+    """Human line for one successful outcome.
+
+    A triage specification reads exactly as it did before [193] (byte-identical,
+    so scripts and logs keyed on it keep working); the direct path says plainly
+    that the card was not promoted.
+    """
+    if outcome.source_status == "triage":
+        return f"Specified {outcome.task_id} → todo{f' — retitled: {outcome.new_title!r}' if outcome.new_title else ''}"
+    if outcome.reason == "already specified":
+        return (f"Specified {outcome.task_id} — spec already recorded, "
+                f"status stays {outcome.source_status}")
+    return f"Specified {outcome.task_id} — recorded spec, status stays {outcome.source_status}"
+
+
 def specify_task(
     task_id: str,
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    backfill: bool = False,
 ) -> SpecifyOutcome:
-    """Specify one triage task and promote it to ``todo``. Expected failures
-    (not in triage, no aux client, API error, malformed reply) surface as
-    ``ok=False`` so an ``--all`` sweep continues."""
-    task, reason = _load_triage_task(task_id)
+    """Specify one task and record a ``specified`` event.
+
+    From ``triage`` the body is rewritten by the auxiliary LLM and the card is
+    promoted to ``todo``. From ``ready``/``blocked`` the body the card already
+    carries is recorded as-is (no LLM) and the status is left alone -- a
+    specification must never unblock a card. Expected failures (unknown id,
+    non-specifiable status, no aux client, API error, a body that is not a
+    spec) surface as ``ok=False`` so an ``--all`` sweep continues. Re-running
+    on a card whose body already has a ``specified`` event is a no-op.
+    """
+    task, reason = _load_specifiable_task(task_id)
     if task is None:
-        return SpecifyOutcome(task_id, False, reason)
+        return _record(SpecifyOutcome(task_id, False, reason))
 
-    raw, reason = _call_aux(
-        "specify", task_id, aux_task="triage_specifier", system=_SYSTEM_PROMPT,
-        user=_USER_TEMPLATE.format(**_task_prompt_fields(task)),
-        max_tokens=HERMES_KANBAN_SPECIFY_MAX_TOKENS, timeout=timeout or 120,
-    )
-    if raw is None:
-        return SpecifyOutcome(task_id, False, reason)
-    raw = raw.strip()
+    source_status = task.status
+    author = author or _profile_author()
+    new_title: Optional[str] = None
+    new_body: Optional[str] = None
 
-    parsed = _extract_json_blob(raw)
-    if parsed is None:
-        # Whole reply becomes the body; the user can edit afterward.
-        if not raw:
-            return SpecifyOutcome(task_id, False, "LLM returned an empty response")
-        new_title, new_body = None, raw
-    else:
-        new_title, new_body = _title_body(parsed)
-        if new_body is None and new_title is None:
-            return SpecifyOutcome(task_id, False, "LLM response missing title and body")
+    if source_status == "triage":
+        raw, reason = _call_aux(
+            "specify", task_id, aux_task="triage_specifier", system=_SYSTEM_PROMPT,
+            user=_USER_TEMPLATE.format(**_task_prompt_fields(task)),
+            max_tokens=HERMES_KANBAN_SPECIFY_MAX_TOKENS, timeout=timeout or 120,
+        )
+        if raw is None:
+            return _record(SpecifyOutcome(task_id, False, reason,
+                                          source_status=source_status, new_status=source_status))
+        raw = raw.strip()
 
-    if new_body is not None:
-        # The rewrite replaces the body wholesale: re-attach any guardrail span
-        # (Stack fit line / red-team provenance tail) the model did not echo,
-        # byte-exact. Cards carrying neither span are untouched.
-        new_body = _preserve_guardrails(new_body, task.body or "")
+        parsed = _extract_json_blob(raw)
+        if parsed is None:
+            # Whole reply becomes the body; the user can edit afterward.
+            if not raw:
+                return _record(SpecifyOutcome(task_id, False, "LLM returned an empty response",
+                                              source_status=source_status,
+                                              new_status=source_status))
+            new_title, new_body = None, raw
+        else:
+            new_title, new_body = _title_body(parsed)
+            if new_body is None and new_title is None:
+                return _record(SpecifyOutcome(task_id, False, "LLM response missing title and body",
+                                              source_status=source_status,
+                                              new_status=source_status))
 
+        if new_body is not None:
+            # The rewrite replaces the body wholesale: re-attach any guardrail span
+            # (Stack fit line / red-team provenance tail) the model did not echo,
+            # byte-exact. Cards carrying neither span are untouched.
+            new_body = _preserve_guardrails(new_body, task.body or "")
+
+    effective_title = new_title if new_title is not None else task.title
+    effective_body = new_body if new_body is not None else task.body
+    problem = spec_problem(effective_title, effective_body)
+    if problem:
+        return _record(SpecifyOutcome(
+            task_id, False, f"not a substantive spec: {problem}",
+            source_status=source_status, new_status=source_status, skipped=True,
+        ))
+
+    already = sha256_text(effective_body) in _specified_shas(task_id)
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
             conn,
             task_id,
             title=new_title,
             body=new_body,
-            author=author or _profile_author(),
+            author=author,
+            backfill=backfill,
+            expected_status=source_status,
         )
     if not ok:
-        # Race: promoted/archived between our read and the write.
-        return SpecifyOutcome(task_id, False, "task moved out of triage before promotion")
-    return SpecifyOutcome(task_id, True, "specified", new_title=new_title)
+        # Race: the card moved (or was archived) across the read/LLM/write window.
+        reason = ("task moved out of triage before promotion" if source_status == "triage"
+                  else "task moved out of a specifiable status")
+        return _record(SpecifyOutcome(task_id, False, reason,
+                                      source_status=source_status,
+                                      new_status=source_status))
+    return _record(SpecifyOutcome(
+        task_id, True, "already specified" if already else "specified",
+        new_title=new_title, source_status=source_status,
+        new_status="todo" if source_status == "triage" else source_status,
+    ))
+
+
+def list_specifiable_ids(*, tenant: Optional[str] = None) -> list[str]:
+    """Ids the sweep should touch: every triage card, then every ``ready``/``blocked``
+    card that carries no ``specified`` event yet, oldest first; ``tenant`` narrows it."""
+    with kbc.connect_closing() as conn:
+        triage = kb.list_tasks(conn, status="triage", tenant=tenant, include_archived=False)
+        rows = conn.execute(
+            "SELECT DISTINCT task_id FROM task_events WHERE kind = 'specified'"
+        ).fetchall()
+        specified = {row["task_id"] for row in rows}
+        pending = []
+        for status in ("ready", "blocked"):
+            for t in kb.list_tasks(conn, status=status, tenant=tenant, include_archived=False):
+                if t.id not in specified:
+                    pending.append(t)
+    pending.sort(key=lambda t: (t.created_at or "", t.id))
+    return [t.id for t in triage] + [t.id for t in pending]
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Task ids in the triage column; ``tenant`` narrows the sweep."""
-    with kbc.connect_closing() as conn:
-        tasks = kb.list_tasks(conn, status="triage", tenant=tenant, include_archived=False)
-    return [t.id for t in tasks]
+    """Kept for the shared ``--all`` driver and older callers: the sweep set.
+
+    Before [193] this was the triage column only; the driver calls it for
+    ``--all``, so it now returns everything a specification may be recorded
+    from. Use :func:`list_specifiable_ids` in new code.
+    """
+    return list_specifiable_ids(tenant=tenant)
